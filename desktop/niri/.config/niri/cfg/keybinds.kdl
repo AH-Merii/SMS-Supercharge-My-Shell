@@ -182,7 +182,7 @@ binds {
     // Cycles both -> external only -> laptop only -> both, and toasts the new
     // state. Never disables the last live output, so it is safe when undocked.
     Mod+Shift+D                         hotkey-overlay-title="Cycle Displays" { spawn "niri-display" "cycle"; }
-    Mod+CTRL+ALT+Shift+D                { spawn "niri-display" "cycle"; }
+    // No hyper twin (Mod+CTRL+ALT+Shift+D): T3 Code uses it for dictation.
 
     // ─── Screenshots ───
     CTRL+Shift+1                        hotkey-overlay-title="Screenshot Area" { screenshot; }
