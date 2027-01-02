@@ -1,0 +1,651 @@
+#!/usr/bin/env python3
+"""rex-machines: a live, read-only health view of this machine and every host in Rex's list.
+
+  rex-machines         show it in this terminal
+  rex-machines open    show it in its own Rex Rune window (or focus the one already open)
+  rex-machines once    print one reading and exit (status 1 when something needs attention)
+"""
+import base64
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+import tty
+from urllib.parse import unquote, urlsplit
+
+INTERVAL = 5            # seconds between readings; disks and services are read every 6th
+HOSTS_INTERVAL = 30     # seconds between reads of Rex's host list
+RETRY_MAX = 60          # longest wait between attempts to reach an offline machine
+DISK_WARN, DISK_BAD = 85, 95    # % used
+MEM_WARN, MEM_BAD = 85, 93      # % used
+TEMP_WARN, TEMP_BAD = 90, 97    # °C; Jetsons slow down at 99
+RESTART_NOTE = 24 * 3600        # how long an unclean restart stays flagged
+SERVICE_NOTE = 15 * 60          # how long a service that restarted itself stays flagged
+
+# Each service passes when any one of its units is active. Units a machine lacks are not shown.
+SERVICES = {
+    "netbird": ["netbird.service"],
+    "ssh": ["ssh.service", "sshd.service", "ssh.socket", "sshd.socket"],
+    "docker": ["docker.service", "docker.socket"],
+    "firewall": ["*firewall*.service"],
+}
+USER_SERVICES = {"rex": ["rex.socket"], "t3code": ["t3code.service"]}
+
+SESSION = "Machines"
+APP_ID = "dev.shuv.rex-rune.machines"
+REX = shutil.which("rex") or os.path.expanduser("~/.local/bin/rex")
+
+# Runs on each machine over one long-lived connection. Needs bash, and no admin rights.
+COLLECTOR = r"""
+main() {
+  exec 2>/dev/null
+  export LC_ALL=C XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$UID}"
+  shopt -s nullglob
+  local temps=() gpus=() f name v out n=0 wait=1 nvidia=
+  for f in /sys/class/thermal/thermal_zone*; do
+    read -r name <"$f/type" && [[ $name != acpitz ]] && temps+=("$f/temp")
+  done
+  for f in /sys/class/hwmon/hwmon*; do
+    read -r name <"$f/name" && [[ $name =~ ^(k10temp|coretemp|zenpower|amdgpu)$ ]] && temps+=("$f"/temp*_input)
+  done
+  ((${#temps[@]})) || temps=(/sys/class/thermal/thermal_zone*/temp)
+  for f in /sys/devices/platform/{,*/}*.gpu/load /sys/devices/platform/{,*/}gpu.0/load; do
+    gpus=("jetson 10 $f")
+  done
+  for f in /sys/class/drm/card*/device/gpu_busy_percent; do gpus+=("amd 1 $f"); done
+  for f in /sys/class/drm/card*/device; do
+    read -r v <"$f/vendor" && [[ $v == 0x10de ]] && nvidia=$f/power/runtime_status
+  done
+  # newest first: "reboot shutdown" is a clean restart, "reboot reboot" is not
+  echo "boot=$(last -x reboot shutdown </dev/null | awk 'NR<3{printf "%s ", $1}')"
+
+  while :; do
+    out=
+    read -r v _ </proc/uptime && out+="up=$v"$'\n'
+    read -r _ v </proc/stat && out+="cpu=$v"$'\n'
+    while read -r name v _; do
+      [[ $name == MemTotal: || $name == MemAvailable: ]] && out+="${name%:}=$v"$'\n'
+    done </proc/meminfo
+    for f in "${temps[@]}"; do v=; read -r v <"$f"; [[ $v ]] && out+="temp=$v"$'\n'; done
+    for f in "${gpus[@]}"; do
+      set -- $f; v=; read -r v <"$3"; [[ $v ]] && out+="gpu=$1 $((v / $2))"$'\n'
+    done
+    if ((n % 6 == 0)); then
+      slow=$(
+        exec </dev/null
+        timeout 5 df -lPk -x tmpfs -x devtmpfs -x overlay -x squashfs -x efivarfs -x iso9660 | sed '1d;s/^/disk=/'
+        timeout 5 systemctl show -p Id,LoadState,ActiveState,UnitFileState,NRestarts @SYSTEM@ | sed 's/^/unit=/'
+        echo unit=
+        timeout 5 systemctl --user show -p Id,LoadState,ActiveState,UnitFileState,NRestarts @USER@ | sed 's/^/user=/'
+        ((PIPESTATUS[0])) && echo nouser=1
+        echo user=
+        { timeout 5 systemctl --failed --no-legend --plain
+          timeout 5 systemctl --user --failed --no-legend --plain; } | awk '{print "failed=" $1}'
+        # only when already awake: asking a sleeping laptop GPU would wake it
+        [[ $nvidia ]] && read -r v <"$nvidia" && [[ $v == active ]] &&
+          timeout 5 nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits | sed 's/^/slowgpu=nvidia /'
+      )
+      out+="slow=1"$'\n'$slow$'\n'
+    fi
+    printf '%send=1\n' "$out"
+    n=$((n + 1))
+    # waits without starting a process, and ends at once when the connection closes
+    if read -rt "$wait"; then n=0; elif (($? <= 128)); then exit; fi
+    wait=@INTERVAL@
+  done
+}
+main
+"""
+
+
+def quoted(groups):
+    return " ".join(f"'{u}'" for units in groups.values() for u in units)
+
+
+COLLECTOR = (COLLECTOR.replace("@SYSTEM@", quoted(SERVICES)).replace("@USER@", quoted(USER_SERVICES))
+             .replace("@INTERVAL@", str(INTERVAL)))
+
+
+def clean(text, limit=200):
+    """Text from elsewhere, made safe to print."""
+    return "".join(c if c.isprintable() else " " for c in text).strip()[:limit]
+
+
+def span(seconds):
+    m = int(seconds) // 60
+    if m < 60:
+        return f"{m}m"
+    return f"{m // 60}h {m % 60}m" if m < 1440 else f"{m // 1440}d {m // 60 % 24}h"
+
+
+def size(kib):
+    g = kib / 1024 ** 2
+    return f"{g / 1024:.1f}T" if g >= 1000 else f"{g:.0f}G" if g >= 10 else f"{g:.1f}G"
+
+
+def ssh_command(endpoint):
+    url = urlsplit(endpoint)
+    target = f"{unquote(url.username)}@{url.hostname}" if url.username else url.hostname
+    port = ["-p", str(url.port)] if url.port else []
+    return ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=5",
+            "-o", "ServerAliveCountMax=3", "-o", "ControlPath=none", "-o", "ClearAllForwardings=yes",
+            *port, "--", target, "exec bash -s"]
+
+
+def explain(stderr):
+    """ssh's last words, in plain language."""
+    for pattern, meaning in (
+        ("could not resolve", "its name was not found"),
+        ("timed out|timeout|no route|unreachable", "no answer"),
+        ("connection refused", "it answers, but SSH is not accepting connections"),
+        ("permission denied|too many auth", "it answers, but SSH refused the login"),
+        ("host key|host identification", "SSH does not trust its host key (new or changed)"),
+    ):
+        if re.search(pattern, stderr, re.I):
+            return meaning
+    lines = [line for line in stderr.splitlines() if line.strip()]
+    return clean(lines[-1], 90) if lines else "the connection closed"
+
+
+class Machine:
+    def __init__(self, label, endpoints, poke, local=False):
+        self.label, self.endpoints, self.poke, self.local = clean(label), endpoints, poke, local
+        self.state, self.reason = "connecting", ""
+        self.data, self.slow, self.boot = {}, {}, ""
+        self.cpu = self.cpu_last = None
+        self.restarts = {}
+        self.seen = None
+        self.proc, self.stopped, self.wake = None, False, threading.Event()
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        ssh = [e for e in self.endpoints if e.startswith("ssh://")]
+        delay = 5
+        while not self.stopped:
+            if self.local or ssh:
+                for command in [["bash", "-s"]] if self.local else map(ssh_command, ssh):
+                    if self.follow(command):
+                        delay = 5
+                        break
+                    if self.stopped:
+                        return
+            else:
+                self.check()
+                delay = 30
+            self.wake.wait(delay)
+            self.wake.clear()
+            delay = min(delay * 2, RETRY_MAX)
+
+    def check(self):
+        """A host added without SSH: Rex can only say whether it answers."""
+        try:
+            out = subprocess.run([REX, "hosts", "check", self.label, "--json"], capture_output=True,
+                                 stdin=subprocess.DEVNULL, timeout=30).stdout
+            up = json.loads(out)["hosts"][0]["status"] == "reachable"
+        except (OSError, ValueError, LookupError, subprocess.TimeoutExpired):
+            up = False
+        self.set(*("basic", "answers, but Rex has no SSH address for it, so no details") if up
+                 else ("offline", "no answer"))
+
+    def set(self, state, reason=""):
+        self.state, self.reason = state, reason
+        self.poke()
+
+    def follow(self, command):
+        """Read from one connection until it ends. True if it ever gave a reading."""
+        got = False
+        with tempfile.TemporaryFile() as err:
+            try:
+                self.proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err)
+                self.proc.stdin.write(COLLECTOR.encode())
+                self.proc.stdin.flush()
+                reading = []
+                for raw in self.proc.stdout:
+                    key, _, value = raw.decode(errors="replace").rstrip("\n").partition("=")
+                    if key == "boot":
+                        self.boot = value.strip()
+                    elif key == "end":
+                        try:
+                            self.take(reading)
+                            got = True
+                        except (ValueError, LookupError):
+                            self.set("basic", "answers, but gave no readings (is it running Linux?)")
+                        reading = []
+                    else:
+                        reading.append((key, clean(value, 400)))
+            except OSError as e:
+                err.write(str(e).encode())
+            if self.proc:
+                self.proc.kill()
+                self.proc.wait()
+            err.seek(0)
+            if not self.stopped:
+                self.set("offline", explain(err.read().decode(errors="replace")))
+        return got
+
+    def take(self, reading):
+        d = {"temps": [], "gpus": []}
+        slow = {"disks": {}, "units": [], "failed": [], "nouser": False, "gpus": []}
+        blocks = {"unit": {}, "user": {}}
+        fresh = False
+        for key, value in reading:
+            if key in ("up", "MemTotal", "MemAvailable"):
+                d[key] = float(value)
+            elif key == "cpu":
+                ticks = [int(t) for t in value.split()[:8]]
+                total, idle = sum(ticks), ticks[3] + ticks[4]
+                if self.cpu_last and total > self.cpu_last[0]:
+                    self.cpu = 100 * (1 - (idle - self.cpu_last[1]) / (total - self.cpu_last[0]))
+                self.cpu_last = total, idle
+            elif key == "temp":
+                d["temps"].append(int(value) / 1000)
+            elif key in ("gpu", "slowgpu"):
+                name, _, load = value.partition(" ")
+                if load.strip().isdigit():
+                    (d if key == "gpu" else slow)["gpus"].append((name, int(load)))
+            elif key == "slow":
+                fresh = True
+            elif key == "disk":
+                part = value.split(None, 5)
+                # one filesystem can be mounted many times; keep its shortest path
+                if len(part) == 6 and len(part[5]) < len(slow["disks"].get(part[0], ("x" * 999,))[0]):
+                    slow["disks"][part[0]] = (part[5], int(part[2]), int(part[3]))
+            elif key in blocks:
+                if value:
+                    k, _, v = value.partition("=")
+                    blocks[key][k] = v
+                elif blocks[key]:
+                    slow["units"].append((key, blocks[key]))
+                    blocks[key] = {}
+            elif key == "failed":
+                slow["failed"].append(value)
+            elif key == "nouser":
+                slow["nouser"] = True
+        if not {"up", "MemTotal", "MemAvailable"} <= d.keys():
+            raise ValueError("incomplete reading")
+        if fresh:
+            self.slow = slow
+            for scope, u in slow["units"]:
+                count = int(u.get("NRestarts") or 0)
+                before, when = self.restarts.get((scope, u["Id"]), (count, 0))
+                self.restarts[scope, u["Id"]] = count, time.time() if count > before else when
+        self.data, self.seen = d, time.time()
+        self.set("online")
+
+    def refresh(self):
+        self.wake.set()
+        try:
+            self.proc.stdin.write(b"\n")
+            self.proc.stdin.flush()
+        except (AttributeError, OSError, ValueError):
+            pass
+
+    def stop(self):
+        self.stopped = True
+        self.wake.set()
+        if self.proc:
+            self.proc.kill()
+
+    def services(self):
+        """[(name, "ok" | "off" | what is wrong)]"""
+        found = []
+        for scope, groups in (("unit", SERVICES), ("user", USER_SERVICES)):
+            for name, wanted in groups.items():
+                units = {u["Id"]: u for s, u in self.slow.get("units", [])
+                         if s == scope and u.get("LoadState") == "loaded" and "Id" in u
+                         and any(re.fullmatch(w.replace(".", r"\.").replace("*", ".*"), u["Id"]) for w in wanted)}
+                # a pattern may match several separate services, so each counts on its own
+                sets = [(i.removesuffix(".service"), [u]) for i, u in units.items()] if "*" in wanted[0] \
+                    else [(name, list(units.values()))] if units else []
+                for label, members in sets:
+                    states = {u["ActiveState"] for u in members}
+                    if states & {"active", "reloading"}:
+                        found.append((label, "ok"))
+                    elif "failed" in states:
+                        found.append((label, "failed"))
+                    elif "activating" in states:
+                        found.append((label, "not up yet, or restarting over and over"))
+                    elif any(u["UnitFileState"].startswith("enabled") for u in members):
+                        found.append((label, "stopped"))
+                    else:
+                        found.append((label, "off"))
+        return found
+
+    def problems(self):
+        """[(level, text)], level 2 for bad and 1 for worth a look"""
+        if self.state == "offline":
+            seen = f", last seen {time.strftime('%H:%M', time.localtime(self.seen))}" if self.seen else ""
+            return [(2, f"Cannot connect: {self.reason}{seen}")]
+        if self.state != "online":
+            return []
+        found, d, now = [], self.data, time.time()
+
+        def limit(value, warn, bad, text):
+            if value >= warn:
+                found.append((2 if value >= bad else 1, text))
+
+        if now - self.seen > 4 * INTERVAL:
+            found.append((1, f"No new readings for {int(now - self.seen)} seconds"))
+        for name, state in self.services():
+            if state not in ("ok", "off"):
+                found.append((2, f"{name}: {state}"))
+        for (_, unit), (_, when) in list(self.restarts.items()):
+            if now - when < SERVICE_NOTE:
+                found.append((1, f"{unit} stopped and was restarted {span(now - when)} ago"))
+        for mount, used, free in self.slow.get("disks", {}).values():
+            pct = 100 * used / (used + free or 1)
+            limit(pct, DISK_WARN, DISK_BAD, f"Low disk space on {mount}: {size(free)} free ({pct:.0f}% used)")
+        limit(self.memory(), MEM_WARN, MEM_BAD, f"Low memory: {size(d['MemAvailable'])} free")
+        if d["temps"]:
+            limit(max(d["temps"]), TEMP_WARN, TEMP_BAD, f"Hot: {max(d['temps']):.0f}°C")
+        if d["up"] < RESTART_NOTE and self.boot != "reboot shutdown":
+            why = "without shutting down first (power cut or crash)" if self.boot == "reboot reboot" \
+                else "for an unknown reason"
+            found.append((1, f"Restarted {span(d['up'])} ago {why}"))
+        known = [n + s for n, _ in self.services() for s in (".service", ".socket")]
+        # run-* units are one-off commands started by hand
+        failed = [u for u in self.slow.get("failed", []) if not u.startswith("run-") and u not in known]
+        if failed:
+            more = f" and {len(failed) - 4} more" if len(failed) > 4 else ""
+            found.append((1, f"Failed in the background: {', '.join(failed[:4])}{more}"))
+        if self.slow.get("nouser"):
+            found.append((1, "Your own services there could not be read"))
+        return sorted(found, key=lambda p: -p[0])
+
+    def memory(self):
+        return 100 * (1 - self.data["MemAvailable"] / self.data["MemTotal"])
+
+
+class Fleet:
+    """This machine, plus whatever Rex's host list holds right now."""
+
+    def __init__(self, poke):
+        self.poke, self.error, self.ready = poke, "", False
+        self.local = Machine(socket.gethostname(), [], poke, local=True)
+        self.hosts = {}
+        threading.Thread(target=self.watch, daemon=True).start()
+
+    def machines(self):
+        return [self.local, *self.hosts.values()]
+
+    def watch(self):
+        while True:
+            self.sync()
+            time.sleep(HOSTS_INTERVAL)
+
+    def sync(self):
+        try:
+            out = subprocess.run([REX, "--autostart=false", "hosts", "list", "--json"], capture_output=True,
+                                 stdin=subprocess.DEVNULL, timeout=20, check=True).stdout
+            listed = {h["host"]["id"]: h["host"] for h in json.loads(out)["hosts"]}
+            self.error = ""
+        except (OSError, ValueError, LookupError, subprocess.SubprocessError):
+            self.error = "Rex's host list could not be read, so this list may be out of date"
+            listed = None
+        if listed is not None:
+            kept = {}
+            for key, host in listed.items():
+                ends = [e for e in host["endpoints"] if not e.startswith("unix:")]
+                old = self.hosts.get(key)
+                if old and (old.label, old.endpoints) == (clean(host["label"]), ends):
+                    kept[key] = old
+                elif ends:
+                    kept[key] = Machine(host["label"], ends, self.poke)
+            gone = [m for k, m in self.hosts.items() if kept.get(k) is not m]
+            self.hosts = kept
+            for m in gone:
+                m.stop()
+        self.ready = True
+        self.poke()
+
+    def stop(self):
+        for m in self.machines():
+            m.stop()
+
+
+RED, YELLOW, GREEN, DIM, BOLD = "31", "33", "32", "90", "1"
+MARK = {0: (GREEN, "●"), 1: (YELLOW, "▲"), 2: (RED, "✖")}
+
+
+def paint(code, text):
+    return f"\x1b[{code}m{text}\x1b[0m"
+
+
+def level_color(value, warn, bad):
+    return RED if value >= bad else YELLOW if value >= warn else GREEN
+
+
+def bar(pct, color, width=8):
+    full = min(width, max(0, round(pct / 100 * width)))
+    return paint(color, "━" * full) + paint(DIM, "─" * (width - full)) + " "
+
+
+def flow(parts, width, indent):
+    """Join (length, text) parts, wrapping to width."""
+    lines, used = [" " * indent], indent
+    for length, text in parts:
+        if used > indent and used + length > width:
+            lines.append(" " * indent)
+            used = indent
+        lines[-1] += text + "  "
+        used += length + 2
+    return lines
+
+
+def wrap(text, width):
+    lines = [""]
+    for word in text.split():
+        if lines[-1] and len(lines[-1]) + 1 + len(word) > width:
+            lines.append("")
+        lines[-1] += (" " if lines[-1] else "") + word[:width]
+    return lines
+
+
+def gpu_text(m):
+    gpus = m.data.get("gpus", []) + m.slow.get("gpus", [])
+    return " ".join(f"{v}%" if n == "jetson" else f"{n} {v}%" for n, v in gpus)
+
+
+def row(m, names, bars):
+    d = m.data
+    pct = m.memory()
+    cells = [f"{span(d['up']):<8}"]
+
+    def cell(value, text, color, width, shown=True):
+        cells.append((bar(value, color) if bars and shown else "") + paint(color, f"{text:<{width}}"))
+
+    cell(m.cpu or 0, "…" if m.cpu is None else f"{m.cpu:.0f}%", GREEN, 6)
+    cell(pct, f"{size(d['MemTotal'] - d['MemAvailable'])}/{size(d['MemTotal'])}", level_color(pct, MEM_WARN, MEM_BAD), 11)
+    disks = m.slow.get("disks", {})
+    root = min(disks.values(), key=lambda x: len(x[0]), default=None)
+    if root:
+        used = 100 * root[1] / (root[1] + root[2] or 1)
+        cell(used, f"{size(root[2])} free", level_color(used, DISK_WARN, DISK_BAD), 11)
+    else:
+        cell(0, "–", DIM, 11)
+    hot = max(d["temps"], default=None)
+    cells.append(paint(DIM, f"{'–':<7}") if hot is None
+                 else paint(level_color(hot, TEMP_WARN, TEMP_BAD), f"{hot:.0f}°C".ljust(7)))
+    cells.append(gpu_text(m) or paint(DIM, "–"))
+    return " ".join(cells)
+
+
+def render(fleet, width):
+    """(title line, body lines, worst problem texts)"""
+    machines = fleet.machines()
+    names = min(24, max(len(m.label) for m in machines))
+    bars = width >= names + 78 + max(len(gpu_text(m)) for m in machines)
+    found = {m: m.problems() for m in machines}
+    worst = {m: max((p[0] for p in found[m]), default=0) for m in machines}
+    troubled = [m for m in machines if worst[m]]
+    waiting = sum(m.state == "connecting" for m in machines)
+    fine = len(machines) - len(troubled) - waiting
+    title = [paint(GREEN, f"● {fine} fine")] if fine else []
+    if troubled:
+        color, mark = MARK[max(worst.values())]
+        title.append(paint(f"{BOLD};{color}", f"{mark} {len(troubled)} to check: {', '.join(m.label for m in troubled)}"))
+    if waiting:
+        title.append(paint(DIM, f"{waiting} connecting"))
+
+    wide = 9 if bars else 0
+    head = (f"   {'MACHINE':<{names}} {'UP':<8} {'CPU':<{6 + wide}} {'MEMORY':<{11 + wide}} "
+            f"{'DISK':<{11 + wide}} {'TEMP':<7} GPU")
+    body = [paint(DIM, head)]
+    for m in machines:
+        color, mark = MARK[worst[m]]
+        label = m.label[:names].ljust(names)
+        if m.state == "connecting":
+            body += ["", f" {paint(DIM, '○')} {label} {paint(DIM, 'connecting…')}"]
+            continue
+        if m.state == "basic":
+            body += ["", f" {paint(color, mark)} {paint(BOLD, label)} "
+                         f"{paint(DIM, m.reason)}"]
+            continue
+        body += ["", f" {paint(color, mark)} {paint(f'{BOLD};{color}' if worst[m] else BOLD, label)} "
+                     + (row(m, names, bars) if m.state == "online" else paint(f"{BOLD};{RED}", "NO ACCESS" if "it answers" in m.reason else "OFFLINE"))]
+        for level, text in found[m]:
+            first, *rest = wrap(text, max(20, width - 8))
+            body.append(f"   {paint(MARK[level][0], f'{MARK[level][1]} {first}')}")
+            body += [f"     {paint(MARK[level][0], line)}" for line in rest]
+        if m.state == "online":
+            marks = {"ok": (GREEN, "✓", ""), "off": (DIM, "○", " off")}
+            parts = []
+            for name, state in m.services():
+                color, mark, suffix = marks.get(state, (RED, "✖", ""))
+                text = name + suffix
+                parts.append((len(text) + 2, paint(color, mark) + " " + (text if state == "ok" else paint(color, text))))
+            if parts:
+                body += flow(parts, width, 3)
+    bad = [f"{m.label}: {text}" for m in machines for level, text in found[m] if level == 2]
+    return " " + "   ".join(title), body, bad
+
+
+def status(bad):
+    """Rex's program status (OSC 7501), so the session list shows trouble with the dashboard hidden."""
+    if not bad:
+        return "\x1b]7501;state=clear\x1b\\"
+    text = base64.b64encode("; ".join(bad)[:400].encode()).decode()
+    return f"\x1b]7501;state=error:app=rex-machines:msg={text}\x1b\\"
+
+
+def live():
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_w, False)
+    os.set_blocking(wake_r, False)
+    quitting = False
+
+    def poke(*_):
+        try:
+            os.write(wake_w, b".")
+        except BlockingIOError:
+            pass
+
+    def leave(*_):
+        nonlocal quitting
+        quitting = True
+        poke()
+
+    signal.signal(signal.SIGWINCH, poke)
+    for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(s, leave)
+    fleet = Fleet(poke)
+    fd, top, sent = sys.stdin.fileno(), 0, []
+    before = termios.tcgetattr(fd)
+    write = lambda s: (sys.stdout.write(s), sys.stdout.flush())
+    try:
+        tty.setcbreak(fd)
+        write(f"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b]2;{SESSION}\x1b\\")
+        while not quitting:
+            width, height = os.get_terminal_size()
+            title, body, bad = render(fleet, width)
+            if fleet.error:
+                title += "   " + paint(YELLOW, fleet.error)
+            room = max(1, height - 4)
+            top = max(0, min(top, len(body) - room))
+            keys = " q quit   r refresh" + ("   ↑↓ scroll" if len(body) > room else "")
+            lines = [title, "", *body[top:top + room]]
+            lines += [""] * (height - 1 - len(lines)) + [paint(DIM, f"{keys}   {time.strftime('%H:%M:%S')}")]
+            write("\x1b[?2026h\x1b[H" + "\r\n".join(f"{line}\x1b[0m\x1b[K" for line in lines[:height]) + "\x1b[?2026l")
+            if bad != sent:
+                write(status(bad))
+                sent = bad
+            ready, _, _ = select.select([fd, wake_r], [], [], INTERVAL)
+            if fd in ready:
+                key = os.read(fd, 32)
+                if key in (b"q", b"Q", b"\x03", b"\x04", b""):
+                    break
+                if key == b"r":
+                    for m in fleet.machines():
+                        m.refresh()
+                top += {b"\x1b[A": -1, b"k": -1, b"\x1b[B": 1, b"j": 1, b"\x1b[5~": -room, b"\x1b[6~": room}.get(key, 0)
+            elif wake_r in ready:
+                time.sleep(0.05)
+                try:
+                    os.read(wake_r, 4096)
+                except BlockingIOError:
+                    pass
+    finally:
+        fleet.stop()
+        try:
+            write(status([]) + "\x1b[?7h\x1b[?25h\x1b[?1049l")
+            termios.tcsetattr(fd, termios.TCSADRAIN, before)
+        except (OSError, termios.error):
+            pass
+
+
+def once():
+    fleet = Fleet(lambda: None)
+    deadline = time.time() + 20
+    while time.time() < deadline and not (fleet.ready and all(
+            m.state in ("offline", "basic") or m.cpu is not None for m in fleet.machines())):
+        time.sleep(0.1)
+    title, body, _ = render(fleet, shutil.get_terminal_size((130, 40)).columns)
+    text = "\n".join([title, "", *body])
+    print(text if sys.stdout.isatty() else re.sub(r"\x1b\[[\d;]*m", "", text))
+    if fleet.error:
+        print(fleet.error, file=sys.stderr)
+    fleet.stop()
+    return int(any(m.problems() for m in fleet.machines()) or bool(fleet.error))
+
+
+def open_window():
+    def rex(*args):
+        return json.loads(subprocess.run([REX, *args], capture_output=True, check=True).stdout)
+
+    dashboard = ["--shell=none", "--json", "--", os.path.abspath(__file__)]
+    session = next((s["session_id"] for s in rex("ls", "--json")["sessions"] if s["label"] == SESSION), None)
+    if not session:
+        session = rex("new", SESSION, *dashboard)["session_id"]
+    elif not rex("block", "ls", "-s", session, "--json")["blocks"]:
+        # quitting leaves the session behind, empty, while a window still shows it
+        rex("run", "-s", session, *dashboard)
+    try:
+        windows = json.loads(subprocess.run(["niri", "msg", "--json", "windows"], capture_output=True).stdout)
+        mine = next(w["id"] for w in windows if w["app_id"] == APP_ID)
+        return subprocess.run(["niri", "msg", "action", "focus-window", "--id", str(mine)]).returncode
+    except (OSError, ValueError, StopIteration):
+        pass
+    sock = f"unix://{os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')}/rex/server.sock"
+    os.execvp("rex-rune", ["rex-rune", "--endpoint", sock, "--session", session, "--app-id", APP_ID])
+
+
+if __name__ == "__main__":
+    match sys.argv[1:]:
+        case []:
+            live()
+        case ["open"]:
+            sys.exit(open_window())
+        case ["once"]:
+            sys.exit(once())
+        case _:
+            print(__doc__.strip())
+            sys.exit(0 if sys.argv[1:] in (["-h"], ["--help"]) else 2)
