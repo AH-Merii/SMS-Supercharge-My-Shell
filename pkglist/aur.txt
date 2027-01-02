@@ -7,6 +7,7 @@
 # review survives `mise run setup`; only an explicit -y / SMS_YES=1 skips it.
 1password-cli
 phinger-cursors
+google-chrome
 # Codex ships inside the ChatGPT desktop app, so there is no package named "codex".
 # Same trust shape as 1password-cli above: the PKGBUILD downloads the deb OpenAI
 # publishes on its own CDN and pins the sha256 that OpenAI's APT repo advertises for
