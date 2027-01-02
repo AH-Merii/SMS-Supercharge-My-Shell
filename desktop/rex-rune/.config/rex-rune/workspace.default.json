@@ -1,0 +1,7 @@
+{
+  "font_family": "FiraCode Nerd Font",
+  "font_size": 16,
+  "font_size_unit": "pt",
+  "chrome_theme": "ghostty:OneDark",
+  "terminal_theme": "follow_chrome"
+}

@@ -1,0 +1,17 @@
+# Desktop-only tools; base/mise reaches servers too.
+[tools."github:shuv1337/rex-rune"]
+version = "latest"
+asset_pattern = "rex-rune-*-x86_64-linux-gnu.tar.gz"
+# workspace.json is copied, not stowed: each save replaces a symlink, and it lists private hosts
+postinstall = '''
+set -eu
+data="${XDG_DATA_HOME:-$HOME/.local/share}"
+config="${XDG_CONFIG_HOME:-$HOME/.config}/rex-rune"
+res="$MISE_TOOL_INSTALL_PATH/resources"
+install -Dm644 "$res/dev.shuv.rex-rune.desktop" "$data/applications/dev.shuv.rex-rune.desktop"
+for size in 32 128 256; do
+  icon="${size}x${size}/apps/dev.shuv.rex-rune.png"
+  install -Dm644 "$res/icons/$icon" "$data/icons/hicolor/$icon"
+done
+[ -e "$config/workspace.json" ] || install -m644 "$config/workspace.default.json" "$config/workspace.json"
+'''
