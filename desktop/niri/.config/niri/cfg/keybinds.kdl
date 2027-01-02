@@ -14,6 +14,8 @@ binds {
     Mod+Space                           hotkey-overlay-title="Open Terminal: Rex Rune" { spawn-sh "exec rex-rune --endpoint \"unix://$XDG_RUNTIME_DIR/rex/server.sock\" --dir \"$HOME\" -e \"$SHELL\""; }
     Mod+CTRL+ALT+Shift+Space            { spawn-sh "exec rex-rune --endpoint \"unix://$XDG_RUNTIME_DIR/rex/server.sock\" --dir \"$HOME\" -e \"$SHELL\""; }
     Mod+Shift+Space                     hotkey-overlay-title="Open Fallback Terminal: Ghostty" { spawn "ghostty"; }
+    Mod+I                               hotkey-overlay-title="Open Machines Dashboard: rex-machines" { spawn-sh "exec \"$HOME/.local/bin/rex-machines\" open"; }
+    Mod+CTRL+ALT+Shift+I                { spawn-sh "exec \"$HOME/.local/bin/rex-machines\" open"; }
     Mod+S                               hotkey-overlay-title="Open Settings: noctalia settings" { spawn "noctalia" "msg" "settings-toggle"; }
     Mod+CTRL+ALT+Shift+S                { spawn "noctalia" "msg" "settings-toggle"; }
     Mod+B                               hotkey-overlay-title="Open Browser: firefox" { spawn "firefox"; }
