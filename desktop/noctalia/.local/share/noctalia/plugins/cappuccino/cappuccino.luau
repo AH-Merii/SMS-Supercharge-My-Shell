@@ -14,14 +14,20 @@ local STATE_KEY = "caffeinated"
 local caffeinated = noctalia.state.get(STATE_KEY) == true
 local frame = 0
 
+-- Hidden frames stay loaded: setImage() blanks the mug for each one Noctalia evicts when its launcher closes.
 local function refresh()
-  if caffeinated then
-    barWidget.setImage("frames/awake-" .. frame .. ".png", false, WIDTH, HEIGHT)
-    barWidget.setTooltip("Caffeine on")
-  else
-    barWidget.setImage("frames/asleep-" .. frame .. ".png", false, WIDTH, HEIGHT)
-    barWidget.setTooltip("Caffeine off")
+  local shown = (if caffeinated then "awake-" else "asleep-") .. frame
+  local images = {}
+  for state, count in { awake = AWAKE_FRAMES, asleep = ASLEEP_FRAMES } do
+    for i = 0, count - 1 do
+      local name = state .. "-" .. i
+      table.insert(images, ui.image({
+        key = name, path = "frames/" .. name .. ".png", width = WIDTH, height = HEIGHT, visible = name == shown,
+      }))
+    end
   end
+  barWidget.render(ui.row({ gap = 0 }, images))
+  barWidget.setTooltip(if caffeinated then "Caffeine on" else "Caffeine off")
 end
 
 local function show(enabled)
