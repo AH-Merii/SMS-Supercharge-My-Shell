@@ -10,12 +10,16 @@ binds {
     // ─── Applications ───
     Mod+Return                          hotkey-overlay-title="Open App Launcher: noctalia launcher" { spawn "noctalia" "msg" "panel-toggle" "launcher"; }
     Mod+CTRL+ALT+Shift+Return           { spawn "noctalia" "msg" "panel-toggle" "launcher"; }
-    Mod+Space                           hotkey-overlay-title="Open Terminal: Ghostty" { spawn "ghostty"; }
-    Mod+CTRL+ALT+Shift+Space            { spawn "ghostty"; }
+    // -e, not a plain launch: a new session each time, closed when its shell exits
+    Mod+Space                           hotkey-overlay-title="Open Terminal: Rex Rune" { spawn-sh "exec rex-rune --endpoint \"unix://$XDG_RUNTIME_DIR/rex/server.sock\" --dir \"$HOME\" -e \"$SHELL\""; }
+    Mod+CTRL+ALT+Shift+Space            { spawn-sh "exec rex-rune --endpoint \"unix://$XDG_RUNTIME_DIR/rex/server.sock\" --dir \"$HOME\" -e \"$SHELL\""; }
+    Mod+Shift+Space                     hotkey-overlay-title="Open Fallback Terminal: Ghostty" { spawn "ghostty"; }
     Mod+S                               hotkey-overlay-title="Open Settings: noctalia settings" { spawn "noctalia" "msg" "settings-toggle"; }
     Mod+CTRL+ALT+Shift+S                { spawn "noctalia" "msg" "settings-toggle"; }
     Mod+B                               hotkey-overlay-title="Open Browser: firefox" { spawn "firefox"; }
     Mod+CTRL+ALT+Shift+B                { spawn "firefox"; }
+    Mod+C                               hotkey-overlay-title="Open Browser: Chrome" { spawn "google-chrome-stable"; }
+    Mod+CTRL+ALT+Shift+C                { spawn "google-chrome-stable"; }
     Mod+P                               hotkey-overlay-title="Open Password Manager: 1Password" { spawn "1password"; }
     Mod+CTRL+ALT+Shift+P                { spawn "1password"; }
     Mod+ALT+L                           hotkey-overlay-title="Lock Screen: noctalia lock" { spawn "noctalia" "msg" "session" "lock"; }
@@ -140,8 +144,7 @@ binds {
 
     // ─── Layout Controls ───
     Mod+CTRL+F                          hotkey-overlay-title="Expand Column Width" { expand-column-to-available-width; }
-    Mod+C                               hotkey-overlay-title="Center Column" { center-column; }
-    Mod+CTRL+ALT+Shift+C                { center-column; }
+    Mod+Shift+C                         hotkey-overlay-title="Center Column" { center-column; }
     Mod+M                               hotkey-overlay-title="Toggle Maximize Column" { maximize-column; }
     Mod+CTRL+ALT+Shift+M                { maximize-column; }
     Mod+CTRL+C                          hotkey-overlay-title="Center Visible Columns" { center-visible-columns; }
